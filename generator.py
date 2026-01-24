@@ -1,204 +1,255 @@
 """
-Модуль для генерации изображений через Stability AI API
+Модуль для взаимодействия с Stability AI API.
+
+Отвечает за генерацию изображений через API.
+Не работает напрямую с Telegram API.
 """
-import os
+
+import asyncio
 import logging
-import requests
-import base64
-from io import BytesIO
-from PIL import Image
-from config import (
-    STABILITY_API_KEY,
-    STABILITY_MODEL,
-    DEFAULT_GUIDANCE_SCALE,
-    DEFAULT_STEPS,
-    DEFAULT_WIDTH,
-    DEFAULT_HEIGHT,
-    DEFAULT_SAMPLER
-)
+from enum import Enum
+from typing import Optional
+
+import aiohttp
+
+from config import STABILITY_API_KEY
 
 logger = logging.getLogger(__name__)
 
 
-class LogoGenerator:
-    """Класс для генерации логотипов через Stability AI API"""
-    
-    # Базовый URL для Stability AI API
-    API_BASE_URL = "https://api.stability.ai"
-    
-    def __init__(self):
-        """Инициализация генератора"""
-        if not STABILITY_API_KEY:
-            raise ValueError("STABILITY_API_KEY не установлен в переменных окружения")
-        
-        # Проверяем формат токена (Stability AI токены обычно длинные строки)
-        if len(STABILITY_API_KEY) < 20:
-            raise ValueError(
-                f"❌ Неверный формат STABILITY_API_KEY!\n\n"
-                f"Токен слишком короткий. Проверьте правильность токена.\n\n"
-                f"📝 Как получить правильный токен:\n"
-                f"1. Зарегистрируйтесь на https://platform.stability.ai\n"
-                f"2. Перейдите на https://platform.stability.ai/account/keys\n"
-                f"3. Создайте новый API ключ\n"
-                f"4. Скопируйте ключ в файл .env:\n"
-                f"   STABILITY_API_KEY=ваш_ключ_здесь\n\n"
-                f"⚠️ Убедитесь, что в .env файле нет пробелов, кавычек или других символов вокруг ключа!"
-            )
-        
-        self.api_key = STABILITY_API_KEY
-        self.model = STABILITY_MODEL
-    
-    def generate_logo(
-        self,
-        prompt: str,
-        negative_prompt: str = None,
-        guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
-        steps: int = DEFAULT_STEPS,
-        width: int = DEFAULT_WIDTH,
-        height: int = DEFAULT_HEIGHT,
-        sampler: str = DEFAULT_SAMPLER
-    ) -> list:
-        """
-        Генерирует логотип по текстовому описанию
-        
-        Args:
-            prompt: Текстовое описание логотипа
-            negative_prompt: Что не должно быть в изображении
-            guidance_scale: Сила следования промпту (7.5 - стандартное значение)
-            steps: Количество шагов генерации (больше = качественнее, но дольше)
-            width: Ширина изображения
-            height: Высота изображения
-            sampler: Алгоритм сэмплирования
-        
-        Returns:
-            list: Список BytesIO объектов с изображениями
-        """
+class StabilityModel(Enum):
+    """Доступные модели Stability AI."""
+
+    CORE = "core"      # ~$0.03, быстро, по умолчанию
+    SD3 = "sd3"        # ~$0.035, лучшее качество логотипов
+    ULTRA = "ultra"    # ~$0.08, максимальное качество
+
+
+class GenerationError(Exception):
+    """Базовое исключение для ошибок генерации."""
+
+    def __init__(self, message: str, user_message: str):
+        super().__init__(message)
+        self.user_message = user_message
+
+
+class APIError(GenerationError):
+    """Ошибка при обращении к API."""
+    pass
+
+
+# Маппинг HTTP кодов на сообщения для пользователя
+ERROR_MESSAGES = {
+    400: "Попробуйте переформулировать описание",
+    401: "Сервис временно недоступен",  # Не показываем детали про API ключ
+    402: "Сервис временно недоступен",
+    403: "Запрос отклонён, измените описание",
+    429: "Подождите минуту и попробуйте снова",
+    500: "Попробуйте позже",
+}
+
+# Базовый URL API
+BASE_URL = "https://api.stability.ai/v2beta/stable-image/generate"
+
+# Negative prompt для улучшения качества
+NEGATIVE_PROMPT = (
+    "text, letters, words, alphabet, numbers, digits, characters, "
+    "typography, font, typeface, writing, caption, label, title, "
+    "text overlay, written text, any text, readable text, "
+    "watermark, signature, copyright, blurry, low quality, "
+    "pixelated, multiple logos, cluttered background, realistic photo, "
+    "human faces, nsfw, offensive content"
+)
+
+# Задержка перед retry при 429 (rate limit)
+RETRY_DELAY_SECONDS = 10
+MAX_RETRIES = 1
+
+
+def _get_endpoint(model: StabilityModel) -> str:
+    """Возвращает URL endpoint для указанной модели."""
+    return f"{BASE_URL}/{model.value}"
+
+
+def _get_user_error_message(status_code: int) -> str:
+    """Возвращает понятное сообщение об ошибке для пользователя."""
+    if status_code >= 500:
+        return ERROR_MESSAGES[500]
+    return ERROR_MESSAGES.get(status_code, "Произошла ошибка, попробуйте позже")
+
+
+async def generate_image(
+    prompt: str,
+    style_suffix: str = "",
+    model: StabilityModel = StabilityModel.CORE,
+    aspect_ratio: str = "1:1",
+    negative_prompt: Optional[str] = None,
+) -> bytes:
+    """
+    Генерирует изображение через Stability AI API.
+
+    Args:
+        prompt: Текстовое описание от пользователя
+        style_suffix: Дополнительные стилевые инструкции
+        model: Модель для генерации (CORE, SD3, ULTRA)
+        aspect_ratio: Соотношение сторон (1:1, 16:9, и т.д.)
+        negative_prompt: Что исключить из генерации
+
+    Returns:
+        bytes: Байты сгенерированного изображения
+
+    Raises:
+        APIError: При ошибке API с понятным сообщением для пользователя
+    """
+    if not STABILITY_API_KEY:
+        logger.error("STABILITY_API_KEY не установлен")
+        raise APIError(
+            "API key not configured",
+            "Сервис временно недоступен"
+        )
+
+    # Формируем полный промпт
+    full_prompt = _build_prompt(prompt, style_suffix)
+    neg_prompt = negative_prompt or NEGATIVE_PROMPT
+
+    endpoint = _get_endpoint(model)
+
+    headers = {
+        "Authorization": f"Bearer {STABILITY_API_KEY}",
+        "Accept": "image/*",
+    }
+
+    logger.info(
+        "Генерация изображения: model=%s, aspect_ratio=%s, prompt_length=%d",
+        model.value,
+        aspect_ratio,
+        len(full_prompt)
+    )
+    logger.debug("Полный промпт: %s", full_prompt)
+
+    retries = 0
+
+    while True:
+        # FormData создаётся внутри цикла — при retry нужен новый экземпляр
+        # content_type нужен чтобы aiohttp отправлял как multipart/form-data
+        form_data = aiohttp.FormData()
+        form_data.add_field("prompt", full_prompt, content_type="text/plain")
+        form_data.add_field("negative_prompt", neg_prompt, content_type="text/plain")
+        form_data.add_field("aspect_ratio", aspect_ratio)
+        form_data.add_field("output_format", "png")
+
         try:
-            # Улучшаем промпт для генерации логотипов
-            enhanced_prompt = self._enhance_prompt(prompt)
-            
-            # Формируем URL для API
-            api_url = f"{self.API_BASE_URL}/v1/generation/{self.model}/text-to-image"
-            
-            # Заголовки запроса
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json"
-            }
-            
-            # Параметры запроса
-            payload = {
-                "text_prompts": [
-                    {
-                        "text": enhanced_prompt,
-                        "weight": 1.0
-                    }
-                ],
-                "cfg_scale": guidance_scale,
-                "steps": steps,
-                "width": width,
-                "height": height,
-                "samples": 1,  # Количество вариантов
-                "sampler": sampler
-            }
-            
-            # Добавляем negative prompt, если указан
-            if negative_prompt:
-                payload["text_prompts"].append({
-                    "text": negative_prompt,
-                    "weight": -1.0
-                })
-            
-            # Отправляем запрос к API
-            logger.info(f"Отправка запроса к Stability AI API: {self.model}")
-            response = requests.post(
-                api_url,
-                headers=headers,
-                json=payload,
-                timeout=120  # Увеличиваем таймаут для генерации
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    endpoint,
+                    headers=headers,
+                    data=form_data,
+                    timeout=aiohttp.ClientTimeout(total=120)
+                ) as response:
+                    if response.status == 200:
+                        image_bytes = await response.read()
+                        logger.info(
+                            "Изображение сгенерировано успешно: %d байт",
+                            len(image_bytes)
+                        )
+                        return image_bytes
+
+                    # Обработка 429 (rate limit) с retry
+                    if response.status == 429 and retries < MAX_RETRIES:
+                        retries += 1
+                        logger.warning(
+                            "Rate limit (429), retry %d/%d через %d сек",
+                            retries,
+                            MAX_RETRIES,
+                            RETRY_DELAY_SECONDS
+                        )
+                        await asyncio.sleep(RETRY_DELAY_SECONDS)
+                        continue
+
+                    # Обработка других ошибок
+                    error_text = await response.text()
+                    logger.error(
+                        "Ошибка API: status=%d, response=%s",
+                        response.status,
+                        error_text[:500]
+                    )
+
+                    user_message = _get_user_error_message(response.status)
+                    raise APIError(
+                        f"API returned {response.status}: {error_text}",
+                        user_message
+                    )
+
+        except aiohttp.ClientError as e:
+            logger.exception("Сетевая ошибка при запросе к API")
+            raise APIError(
+                f"Network error: {e}",
+                "Ошибка соединения, попробуйте позже"
+            ) from e
+        except asyncio.TimeoutError:
+            logger.error("Таймаут при запросе к API")
+            raise APIError(
+                "Request timeout",
+                "Сервер не ответил вовремя, попробуйте позже"
             )
-            logger.info(f"Получен ответ от API: статус {response.status_code}")
-            
-            # Проверяем ответ
-            if response.status_code == 200:
-                result = response.json()
-                
-                # Stability AI возвращает base64 изображения в массиве artifacts
-                images = []
-                if "artifacts" in result:
-                    for artifact in result["artifacts"]:
-                        finish_reason = artifact.get("finishReason", "SUCCESS")
-                        if finish_reason == "SUCCESS" and "base64" in artifact:
-                            # Декодируем base64 изображение
-                            try:
-                                image_data = base64.b64decode(artifact["base64"])
-                                images.append(BytesIO(image_data))
-                            except Exception as e:
-                                logger.warning(f"Ошибка декодирования изображения: {e}")
-                                continue
-                        elif finish_reason != "SUCCESS":
-                            logger.warning(f"Изображение не сгенерировано, причина: {finish_reason}")
-                
-                if not images:
-                    error_detail = "Не удалось получить изображение из ответа API"
-                    if "artifacts" in result and result["artifacts"]:
-                        error_detail += f". Причины: {[a.get('finishReason', 'UNKNOWN') for a in result['artifacts']]}"
-                    raise Exception(error_detail)
-                
-                return images
-            else:
-                error_msg = f"HTTP {response.status_code}"
-                try:
-                    error_data = response.json()
-                    if "message" in error_data:
-                        error_msg = error_data["message"]
-                    elif "errors" in error_data:
-                        error_msg = str(error_data["errors"])
-                    elif "name" in error_data and "message" in error_data:
-                        error_msg = f"{error_data.get('name', 'Error')}: {error_data.get('message', 'Unknown error')}"
-                except:
-                    error_msg = response.text[:200] if response.text else error_msg
-                
-                raise Exception(f"Ошибка API Stability AI ({response.status_code}): {error_msg}")
-        
-        except requests.exceptions.RequestException as e:
-            raise Exception(f"Ошибка при запросе к API: {str(e)}")
-        except Exception as e:
-            raise Exception(f"Ошибка при генерации: {str(e)}")
-    
-    def _enhance_prompt(self, prompt: str) -> str:
-        """
-        Улучшает промпт для лучшей генерации логотипов
-        
-        Args:
-            prompt: Исходный промпт пользователя
-        
-        Returns:
-            str: Улучшенный промпт
-        """
-        # Добавляем ключевые слова для генерации логотипов
-        logo_keywords = "logo, professional, high quality, vector style, clean background, minimalist"
-        
-        # Если пользователь не указал стиль, добавляем базовые улучшения
-        enhanced = f"{prompt}, {logo_keywords}"
-        
-        return enhanced
-    
-    def validate_image(self, image_data: BytesIO) -> bool:
-        """
-        Проверяет, что данные являются валидным изображением
-        
-        Args:
-            image_data: Данные изображения
-        
-        Returns:
-            bool: True если изображение валидно
-        """
-        try:
-            image_data.seek(0)
-            Image.open(image_data)
-            image_data.seek(0)
-            return True
-        except Exception:
-            return False
+
+
+def _build_prompt(user_prompt: str, style_suffix: str = "") -> str:
+    """
+    Формирует полный промпт для генерации логотипа.
+
+    Args:
+        user_prompt: Описание от пользователя
+        style_suffix: Дополнительные стилевые модификаторы
+
+    Returns:
+        str: Полный промпт для API
+    """
+    parts = [user_prompt.strip()]
+
+    if style_suffix:
+        parts.append(style_suffix)
+
+    parts.extend([
+        "logo design",
+        "emblem",
+        "icon",
+        "NO TEXT",
+        "NO LETTERS",
+        "NO WORDS",
+        "symbol only",
+        "without any text",
+        "professional quality",
+        "centered composition",
+        "clean white background",
+        "vector graphic style"
+    ])
+
+    return ", ".join(parts)
+
+
+async def test_api() -> None:
+    """
+    Тестовая функция для проверки работы API.
+
+    Генерирует простой тестовый логотип.
+    Запуск: python -c "import asyncio; from generator import test_api; asyncio.run(test_api())"
+    """
+    logging.basicConfig(level=logging.DEBUG)
+
+    try:
+        logger.info("Запуск тестовой генерации...")
+        image_bytes = await generate_image(
+            prompt="simple geometric cat logo",
+            style_suffix="minimalist, clean lines",
+        )
+
+        # Сохраняем результат для проверки
+        with open("test_logo.png", "wb") as f:
+            f.write(image_bytes)
+
+        logger.info("Тест успешен! Изображение сохранено в test_logo.png")
+
+    except APIError as e:
+        logger.error("Тест провален: %s (user message: %s)", e, e.user_message)
+        raise

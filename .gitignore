@@ -47,3 +47,7 @@ Thumbs.db
 # Generated images (опционально)
 generated_logos/
 temp_images/
+test_logo.png
+
+# Agents logs
+.agent_output/
